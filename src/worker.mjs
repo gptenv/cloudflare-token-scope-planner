@@ -1,10 +1,10 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { HTTPFacilitatorClient } from '@x402/core/server';
+import { x402HTTPResourceServer } from '@x402/core/http';
 import { ExactEvmScheme } from '@x402/evm/exact/server';
 import { bazaarResourceServerExtension, declareDiscoveryExtension } from '@x402/extensions/bazaar';
 import { createPaymentWrapper, x402ResourceServer } from '@x402/mcp';
-import { paymentMiddleware } from '@x402/hono';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { operationIndex, planOperations, previewOperation } from './planner.mjs';
@@ -41,6 +41,24 @@ function result(value) {
 function validPayTo(value) { return /^0x[0-9a-f]{40}$/i.test(value ?? ''); }
 
 const app = new Hono();
+let cachedHttpServer;
+async function httpPaymentServer(recipient, extensions) {
+  const resourceServer = await paymentServer(recipient);
+  if (!cachedHttpServer || cachedRecipient !== recipient) {
+    cachedHttpServer = new x402HTTPResourceServer(resourceServer, {
+      'POST /v1/plan': {
+        accepts: [{ scheme: 'exact', network: NETWORK, payTo: recipient, price: PRICE }],
+        description: DESCRIPTION,
+        mimeType: 'application/json',
+        serviceName: 'Cloudflare Token Scope Planner',
+        extensions,
+      },
+    });
+    await cachedHttpServer.initialize();
+    cachedRecipient = recipient;
+  }
+  return cachedHttpServer;
+}
 app.get('/', c => c.html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Cloudflare Token Scope Planner</title><main style="max-width:52rem;margin:3rem auto;padding:0 1rem;font:16px/1.6 system-ui"><h1>Cloudflare Token Scope Planner</h1><p>Find the permission groups Cloudflare documents for one or more API operations. Start with the free one-operation preview. Batch plans support up to 25 operations and cost ${PRICE} USDC on Base.</p><p>The planner uses Cloudflare’s published OpenAPI permission metadata. It does not accept Cloudflare API tokens or create credentials.</p><p><a href="/example">Free worked example</a> · <a href="/openapi.json">OpenAPI</a> · <a href="/mcp">MCP endpoint</a> · <a href="/payments">Payment options</a></p><h2>Connect with MCP</h2><pre>{"mcpServers":{"cloudflare-token-scope-planner":{"url":"https://cloudflare-token-scope-planner.defcronyke.workers.dev/mcp"}}}</pre><h2>Paid API</h2><p>POST a JSON object with an <code>operations</code> array to <code>/v1/plan</code>. An unsigned request returns an x402 quote.</p></main></html>`));
 app.get('/health', c => c.json({ ok: true, service: 'cloudflare-token-scope-planner', snapshot_date: operationIndex.snapshot_date }));
 app.get('/example', c => c.json({ example_only: true, request: example, response: planOperations(example.operations), free_trial: 'preview_operation returns a free one-operation report; plan_batch handles up to 25 operations.' }));
@@ -97,15 +115,44 @@ app.post('/v1/plan', async c => {
   }
   const recipient = c.env.PAY_TO;
   if (!validPayTo(recipient)) return c.json({ error: 'Payment configuration unavailable.' }, 503);
-  const server = await paymentServer(recipient);
-  const middleware = paymentMiddleware({ 'POST /v1/plan': {
-    accepts: { scheme: 'exact', network: NETWORK, payTo: recipient, price: PRICE },
-    description: DESCRIPTION, mimeType: 'application/json', serviceName: 'Cloudflare Token Scope Planner',
-    extensions: declareDiscoveryExtension({ bodyType: 'json', inputSchema: z.toJSONSchema(inputSchema), input: example,
-      output: { example: planOperations(example.operations) } }),
-  } }, server);
-  const response = await middleware(c, async () => c.json(plan));
-  return response ?? c.res;
+  const extensions = { ...declareDiscoveryExtension({ bodyType: 'json', inputSchema: z.toJSONSchema(inputSchema), input: example,
+    output: { example: planOperations(example.operations) } }) };
+  const server = await httpPaymentServer(recipient, extensions);
+  const requestContext = {
+    adapter: {
+      getHeader: name => c.req.header(name),
+      getMethod: () => c.req.method,
+      getPath: () => c.req.path,
+      getUrl: () => c.req.url,
+      getAcceptHeader: () => c.req.header('Accept') || '',
+      getUserAgent: () => c.req.header('User-Agent') || '',
+    },
+    path: c.req.path,
+    method: c.req.method,
+    paymentHeader: c.req.header('PAYMENT-SIGNATURE'),
+  };
+  const result = await server.processHTTPRequest(requestContext);
+  if (result.type === 'payment-error') {
+    return new Response(JSON.stringify(result.response.body || {}), {
+      status: result.response.status,
+      headers: result.response.headers,
+    });
+  }
+  if (result.type !== 'payment-verified') return c.json(plan);
+  const responseBody = new TextEncoder().encode(JSON.stringify(plan));
+  const settle = await server.processSettlement(
+    result.paymentPayload,
+    result.paymentRequirements,
+    result.declaredExtensions,
+    { request: requestContext, responseBody, responseHeaders: { 'content-type': 'application/json' } },
+    undefined,
+    result.beforeHandlerSettlement,
+  );
+  if (!settle.success) {
+    return new Response(JSON.stringify(settle.response.body || {}), { status: settle.response.status, headers: settle.response.headers });
+  }
+  const headers = new Headers({ 'content-type': 'application/json', ...settle.headers, 'cache-control': 'private' });
+  return new Response(responseBody, { status: 200, headers });
 });
 
 app.post('/mcp', async c => {

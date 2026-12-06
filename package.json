@@ -8,14 +8,14 @@
     "build": "wrangler deploy --dry-run --outdir dist"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.32.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@x402/core": "2.30.0",
     "@x402/evm": "2.30.0",
     "@x402/extensions": "2.30.0",
     "@x402/hono": "2.30.0",
     "@x402/mcp": "2.30.0",
     "hono": "^4.13.23",
-    "zod": "4.6.6"
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "wrangler": "4.171.0"
